@@ -117,7 +117,7 @@ func guestRuncOptions(ctx context.Context, opts *ptypes.Any) (*ptypes.Any, error
 }
 
 // NewTaskService creates a new instance of a task service
-func NewTaskService(ctx context.Context, svc *sandbox.SandboxService, publisher shim.Publisher, sd shutdown.Service) (taskAPI.TTRPCTaskService, error) {
+func NewTaskService(ctx context.Context, svc *sandbox.SandboxService, rootfs *SandboxRootfs, publisher shim.Publisher, sd shutdown.Service) (taskAPI.TTRPCTaskService, error) {
 	var debug bool
 	if opts, ok := ctx.Value(shim.OptsKey{}).(shim.Opts); ok {
 		debug = opts.Debug
@@ -127,6 +127,7 @@ func NewTaskService(ctx context.Context, svc *sandbox.SandboxService, publisher 
 		context:          ctx,
 		sb:               svc,
 		svc:              svc,
+		rootfs:           rootfs,
 		events:           make(chan any, 128),
 		containers:       make(map[string]*container),
 		socketForwards:   newSocketForwardHub(svc),
@@ -215,6 +216,9 @@ type service struct {
 	// svc is the full SandboxService. It is non-nil when using the containerd
 	// sandbox API path, and nil on the legacy single-container path.
 	svc *sandbox.SandboxService
+
+	// rootfs has the container rootfses whose disks the sandbox VM booted with.
+	rootfs *SandboxRootfs
 
 	context context.Context
 	events  chan any
@@ -380,21 +384,21 @@ func (s *service) createSandboxedContainer(ctx context.Context, r *taskAPI.Creat
 	}
 	sharedRes := &sharedResources{client: vmc, sandboxID: s.svc.SandboxID()}
 
+	guestRootfsMounts, attached, err := s.rootfs.guestMounts(r.ID, r.Rootfs)
+	if err != nil {
+		return nil, errgrpc.ToGRPC(err)
+	}
+
 	// Load the OCI bundle and apply per-container transformers.
 	var (
 		ctrNetCfg ctrNetConfig
 		devShm    = shareDevShmMounter{containerID: r.ID, getDevShmFn: sharedRes.getDevShm}
 		svm       = sandboxVolumeMounter{fs: fs, containerID: r.ID}
-		blockM    blockMounter
 		sfpr      = socketForwardsProvider{containerID: r.ID}
 	)
 
-	// For the sandboxed path we use a dummy disk allocator since block
-	// devices cannot be hotplugged. ext4 volumes are still supported via
-	// the legacy path only.
-	da := newDiskAllocator(s.sb.ReservedDisks())
-
 	b, err := bundle.Load(ctx, r.Bundle,
+		refuseBlockVolumes,
 		svm.FromBundle,
 		// Must run after svm.FromBundle: svm only rewrites mounts that
 		// already have Type "bind", and a /dev/shm mount is still "tmpfs"
@@ -437,20 +441,32 @@ func (s *service) createSandboxedContainer(ctx context.Context, r *taskAPI.Creat
 	// mounts it read-only; anything else (in particular the common
 	// overlay/erofs assembly) needs it written to the assembled rootfs
 	// itself, which is only available after ShareRootfs runs.
-	placeholderSrc, placeholderBeforeAssembly := udsPlaceholderSource(r.Rootfs, fs.RootfsHostPath(r.ID))
-	if placeholderBeforeAssembly {
-		sfpr.CreateRootfsPlaceholders(ctx, placeholderSrc)
-	}
+	// A rootfs on attached disks has no path on the host; there, the OCI
+	// runtime creates the placeholders, as it does on the legacy path.
+	if !attached {
+		placeholderSrc, placeholderBeforeAssembly := udsPlaceholderSource(r.Rootfs, fs.RootfsHostPath(r.ID))
+		if placeholderBeforeAssembly {
+			sfpr.CreateRootfsPlaceholders(ctx, placeholderSrc)
+		}
 
-	// Assemble the container rootfs on the host inside the shared dir.
-	guestRootfs, err := fs.ShareRootfs(ctx, r.ID, r.Rootfs)
-	if err != nil {
-		fs.Unshare(ctx, r.ID) //nolint:errcheck
-		return nil, errgrpc.ToGRPC(fmt.Errorf("share rootfs for %s: %w", r.ID, err))
-	}
+		// Assemble the container rootfs on the host inside the shared dir.
+		guestRootfs, err := fs.ShareRootfs(ctx, r.ID, r.Rootfs)
+		if err != nil {
+			fs.Unshare(ctx, r.ID) //nolint:errcheck
+			return nil, errgrpc.ToGRPC(fmt.Errorf("share rootfs for %s: %w", r.ID, err))
+		}
 
-	if !placeholderBeforeAssembly {
-		sfpr.CreateRootfsPlaceholders(ctx, placeholderSrc)
+		if !placeholderBeforeAssembly {
+			sfpr.CreateRootfsPlaceholders(ctx, placeholderSrc)
+		}
+
+		// The rootfs mount specs presented to the guest Task service are just
+		// a bind from the already-mounted shared path.
+		guestRootfsMounts = []*types.Mount{{
+			Type:    "bind",
+			Source:  guestRootfs,
+			Options: []string{"rbind"},
+		}}
 	}
 
 	nwJSON, err := json.Marshal(ctrNetCfg)
@@ -459,14 +475,6 @@ func (s *service) createSandboxedContainer(ctx context.Context, r *taskAPI.Creat
 		return nil, errgrpc.ToGRPC(fmt.Errorf("marshal container network config: %w", err))
 	}
 	b.AddExtraFile(nwcfg.Filename, nwJSON)
-
-	// Process ext4 volume mounts in the OCI spec. Note: hotplug is not
-	// supported so ext4 volumes are not usable in sandboxed mode; FromBundle
-	// will return no-op if there are no ext4 mounts.
-	if err := blockM.FromBundle(ctx, b, r.ID, &da); err != nil {
-		fs.Unshare(ctx, r.ID) //nolint:errcheck
-		return nil, errgrpc.ToGRPC(err)
-	}
 
 	// vmc was already fetched above (sharedRes needs it before bundle.Load
 	// runs).
@@ -496,26 +504,17 @@ func (s *service) createSandboxedContainer(ctx context.Context, r *taskAPI.Creat
 	// entry here: sandboxVolumeMounter already exposed them inside the same
 	// "containers" virtiofs share that guestRootfs lives in, so the guest
 	// sees their content without any extra guest-side mount step.
-	var mountSpecs []*mountAPI.MountSpec
-	mountSpecs = append(mountSpecs, &mountAPI.MountSpec{
-		Type:    "bind",
-		Source:  guestRootfs,
-		Target:  br.Bundle + "/rootfs",
-		Options: []string{"rbind"},
-	})
-	for _, m := range blockM.VmMounts() {
-		mountSpecs = append(mountSpecs, &mountAPI.MountSpec{
-			Type:    m.Type,
-			Source:  m.Source,
-			Target:  m.Target,
-			Options: m.Options,
-		})
-	}
-
-	mc := mountAPI.NewTTRPCMountClient(vmc)
-	if _, err := mc.MountAll(ctx, &mountAPI.MountAllRequest{Mounts: mountSpecs}); err != nil {
-		fs.Unshare(ctx, r.ID) //nolint:errcheck
-		return nil, errgrpc.ToGRPC(fmt.Errorf("guest MountAll: %w", err))
+	if !attached {
+		mc := mountAPI.NewTTRPCMountClient(vmc)
+		if _, err := mc.MountAll(ctx, &mountAPI.MountAllRequest{Mounts: []*mountAPI.MountSpec{{
+			Type:    "bind",
+			Source:  guestRootfsMounts[0].Source,
+			Target:  br.Bundle + "/rootfs",
+			Options: []string{"rbind"},
+		}}}); err != nil {
+			fs.Unshare(ctx, r.ID) //nolint:errcheck
+			return nil, errgrpc.ToGRPC(fmt.Errorf("guest MountAll: %w", err))
+		}
 	}
 
 	rio := stdio.Stdio{
@@ -549,14 +548,6 @@ func (s *service) createSandboxedContainer(ctx context.Context, r *taskAPI.Creat
 		execStdinEOF:  make(map[string]func() error),
 		sharedFSID:    r.ID, // record for cleanup in Delete
 	}
-
-	// For the sandboxed path the rootfs mount specs presented to the guest
-	// Task service are just a bind from the already-mounted shared path.
-	guestRootfsMounts := []*types.Mount{{
-		Type:    "bind",
-		Source:  guestRootfs,
-		Options: []string{"rbind"},
-	}}
 
 	tc := taskAPI.NewTTRPCTaskClient(vmc)
 	resp, err := tc.Create(ctx, &taskAPI.CreateTaskRequest{

@@ -53,22 +53,22 @@ const gptLayerThreshold = 8
 // A single instance is shared across rootfs and volume disk allocation so
 // that all disks within a container get unique, collision-free letters.
 type diskAllocator struct {
-	start byte // first letter available for container disks
-	next  byte // next letter to assign
+	start int // first letter available for container disks
+	next  int // next letter to assign
 }
 
 // newDiskAllocator returns a diskAllocator whose first letter is
 // 'a'+reserved, skipping the virtio-block devices the VM implementation
 // pre-attaches before any container disks.
 func newDiskAllocator(reserved int) diskAllocator {
-	first := byte('a') + byte(reserved)
+	first := 'a' + reserved
 	return diskAllocator{start: first, next: first}
 }
 
-func (d *diskAllocator) Next() byte { c := d.next; d.next++; return c }
+func (d *diskAllocator) Next() byte { c := d.next; d.next++; return byte(c) }
 
 // count returns the number of container disks allocated so far.
-func (d *diskAllocator) count() int { return int(d.next - d.start) }
+func (d *diskAllocator) count() int { return d.next - d.start }
 
 type diskOptions struct {
 	name     string
@@ -174,11 +174,10 @@ func transformMounts(ctx context.Context, id string, ms []*types.Mount, da *disk
 			if len(disk) > 36 {
 				disk = disk[:36]
 			}
-			// TODO: Check read only option
 			addDisks = append(addDisks, diskOptions{
 				name:     disk,
 				source:   m.Source,
-				readOnly: false,
+				readOnly: isReadOnly(m.Options),
 				vmdk:     false,
 			})
 			am = append(am, &types.Mount{
@@ -337,6 +336,21 @@ func filterOptions(options []string) []string {
 	return filtered
 }
 
+// isReadOnly reports whether mount options ask for a read-only mount. A later `rw`
+// overrides an earlier `ro` and vice versa.
+func isReadOnly(options []string) bool {
+	readOnly := false
+	for _, opt := range options {
+		switch opt {
+		case "ro":
+			readOnly = true
+		case "rw":
+			readOnly = false
+		}
+	}
+	return readOnly
+}
+
 type bindMounter struct {
 	mounts []bindMount
 }
@@ -395,24 +409,12 @@ func (bm *bindMounter) FromBundle(ctx context.Context, b *bundle.Bundle) error {
 		// Honor a read-only request from the OCI spec by marking the
 		// virtiofs share read-only at the host edge. The guest `ro`
 		// mount option preserved in the OCI spec acts as defense in
-		// depth. Match typical mount-option semantics: scan all options
-		// without short-circuiting so that later `rw` overrides an
-		// earlier `ro` (and vice-versa).
-		readOnly := false
-		for _, opt := range m.Options {
-			switch opt {
-			case "ro":
-				readOnly = true
-			case "rw":
-				readOnly = false
-			}
-		}
-
+		// depth.
 		transformed := bindMount{
 			tag:      tag,
 			hostSrc:  hostSrc,
 			vmTarget: vmTarget,
-			readOnly: readOnly,
+			readOnly: isReadOnly(m.Options),
 		}
 
 		bm.mounts = append(bm.mounts, transformed)
@@ -480,17 +482,10 @@ func (bm *blockMounter) FromBundle(ctx context.Context, b *bundle.Bundle, id str
 		b.Spec.Mounts[i].Type = "bind"
 		b.Spec.Mounts[i].Source = vmTarget
 
-		readonly := false
 		var flags sandbox.DiskFlags
-		for _, opt := range m.Options {
-			if opt == "ro" {
-				flags |= sandbox.DiskFlagReadonly
-				readonly = true
-				break
-			}
-		}
 		bindOpts := []string{"rbind"}
-		if readonly {
+		if isReadOnly(m.Options) {
+			flags |= sandbox.DiskFlagReadonly
 			bindOpts = append(bindOpts, "ro")
 		}
 		b.Spec.Mounts[i].Options = bindOpts

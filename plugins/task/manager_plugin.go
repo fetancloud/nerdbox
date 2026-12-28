@@ -67,9 +67,10 @@ func init() {
 			// Wire the bundle-derived VM start options callback into the
 			// SandboxService so that StartSandbox can boot the VM with the
 			// correct resources and networking without importing the task package.
-			svc.RegisterStartOptions(task.SandboxStartOptions(debug))
+			rootfs := task.NewSandboxRootfs(svc.ReservedDisks())
+			svc.RegisterStartOptions(task.SandboxStartOptions(debug, rootfs))
 
-			return task.NewTaskService(ic.Context, svc, pp.(shim.Publisher), ss.(shutdown.Service))
+			return task.NewTaskService(ic.Context, svc, rootfs, pp.(shim.Publisher), ss.(shutdown.Service))
 		},
 	})
 }

@@ -57,7 +57,7 @@ type sandboxVolumeMounter struct {
 // spec is sent to the guest.
 func (vm *sandboxVolumeMounter) FromBundle(ctx context.Context, b *bundle.Bundle) error {
 	for i, m := range b.Spec.Mounts {
-		if m.Type != "bind" {
+		if !isBindMount(m) {
 			continue
 		}
 
@@ -81,6 +81,7 @@ func (vm *sandboxVolumeMounter) FromBundle(ctx context.Context, b *bundle.Bundle
 		vm.n++
 
 		b.Spec.Mounts[i].Source = guestPath
+		b.Spec.Mounts[i].Type = "bind"
 	}
 
 	return nil

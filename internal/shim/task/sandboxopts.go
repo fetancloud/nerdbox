@@ -18,6 +18,7 @@ package task
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 
@@ -29,14 +30,14 @@ import (
 
 // SandboxStartOptions parses the sandbox OCI bundle at bundlePath to derive
 // the VM start options: resources (CPU/mem), networking (NICs, init args),
-// and resolv.conf injection. It is registered with the SandboxService as its
+// rootfs disks and resolv.conf injection. It is registered with the SandboxService as its
 // StartOptionsFunc, allowing the sandbox service to boot the VM without
 // importing the task package (avoiding a circular dependency).
 //
 // bundlePath is the path the containerd sandbox controller passed in
 // CreateSandboxRequest.BundlePath. It may be the shim's working directory for
 // the sandbox bundle.
-func SandboxStartOptions(debug bool) sandbox.StartOptionsFunc {
+func SandboxStartOptions(debug bool, rootfs *SandboxRootfs) sandbox.StartOptionsFunc {
 	return func(ctx context.Context, bundlePath string) ([]sandbox.Opt, error) {
 		var (
 			nwpr        networksProvider
@@ -44,7 +45,12 @@ func SandboxStartOptions(debug bool) sandbox.StartOptionsFunc {
 			dumpInfoCfg dumpInfoConfig
 		)
 
-		_, err := bundle.LoadSandboxConfig(ctx, bundlePath,
+		// A failed start can be repeated with another configuration.
+		if err := rootfs.reset(); err != nil {
+			return nil, err
+		}
+
+		b, err := bundle.LoadSandboxConfig(ctx, bundlePath,
 			nwpr.FromBundle,
 			resCfg.FromBundle,
 			dumpInfoCfg.FromBundle,
@@ -82,7 +88,10 @@ func SandboxStartOptions(debug bool) sandbox.StartOptionsFunc {
 			}, nil
 		}
 
-		var opts []sandbox.Opt
+		opts, err := rootfs.attach(ctx, b)
+		if err != nil {
+			return nil, errors.Join(err, rootfs.reset())
+		}
 		opts = append(opts, resCfg.SandboxOpts()...)
 		opts = append(opts, nwpr.SandboxOptions()...)
 		opts = append(opts, dumpInfoCfg.SandboxOpts()...)

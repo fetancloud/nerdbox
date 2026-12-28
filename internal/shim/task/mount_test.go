@@ -102,6 +102,21 @@ func TestBlockMountsProvider(t *testing.T) {
 			},
 		},
 		{
+			name: "ext4 mount ro then rw",
+			mounts: []specs.Mount{
+				{Type: "ext4", Source: "/vol/myvolume.img", Destination: "/data", Options: []string{"ro", "rw"}},
+			},
+			wantDisks: []sandbox.Disk{
+				{BlockID: "disk-97-cid", MountPath: "/vol/myvolume.img"},
+			},
+			wantSpecMounts: []specs.Mount{
+				{Type: "bind", Source: "/run/mnt/sda", Destination: "/data", Options: []string{"rbind"}},
+			},
+			wantVmMounts: []mount.Mount{
+				{Type: "ext4", Source: "/dev/vda", Target: "/run/mnt/sda", Options: []string{"ro", "rw"}},
+			},
+		},
+		{
 			name: "multiple ext4 mounts",
 			mounts: []specs.Mount{
 				{Type: "ext4", Source: "/vol/vol1.img", Destination: "/data"},
@@ -478,6 +493,31 @@ func makeErofsLayer(t *testing.T, dir, name string, size int64) string {
 	require.NoError(t, f.Truncate(size))
 	require.NoError(t, f.Close())
 	return p
+}
+
+func TestTransformMountsExt4ReadOnly(t *testing.T) {
+	for _, tc := range []struct {
+		options, guest []string
+		flags          sandbox.DiskFlags
+	}{
+		{nil, nil, 0},
+		{[]string{"rw", "loop"}, []string{"rw"}, 0},
+		{[]string{"ro", "loop"}, []string{"ro"}, sandbox.DiskFlagReadonly},
+		{[]string{"rw", "noatime", "ro"}, []string{"rw", "noatime", "ro"}, sandbox.DiskFlagReadonly},
+		{[]string{"ro", "rw"}, []string{"ro", "rw"}, 0},
+	} {
+		da := newDiskAllocator(1)
+		out, opts, err := transformMounts(context.Background(), "cid", []*types.Mount{
+			{Type: "ext4", Source: "/rwlayer.img", Options: tc.options},
+		}, &da, t.TempDir())
+		require.NoError(t, err)
+		require.Len(t, out, 1)
+		assert.Equal(t, "/dev/vdb", out[0].Source)
+		assert.Equal(t, tc.guest, out[0].Options)
+		disks := applyOpts(opts).Disks
+		require.Len(t, disks, 1)
+		assert.Equal(t, tc.flags, disks[0].Flags, "%v", tc.options)
+	}
 }
 
 // TestTransformMountsErofs covers the erofs branches of transformMounts:
